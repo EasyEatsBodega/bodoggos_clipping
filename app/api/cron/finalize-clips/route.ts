@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getXProvider } from "@/lib/x-provider";
 import { computePayoutAmount } from "@/lib/payout-calc";
+import { getGhostwritingCampaignIds, shouldRejectMissingTweet } from "@/lib/ghostwriting";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -25,7 +26,7 @@ async function handle(req: Request) {
   const { data: clips, error } = await admin
     .from("clips")
     .select(
-      "id, tweet_id, impressions, poll_count, cpm_rate_snapshot, max_payout_snapshot, flat_fee_snapshot, min_views_snapshot, botting_suspected, missing_poll_count",
+      "id, campaign_id, tweet_id, impressions, poll_count, cpm_rate_snapshot, max_payout_snapshot, flat_fee_snapshot, min_views_snapshot, botting_suspected, missing_poll_count",
     )
     .eq("status", "tracking")
     .lte("tracking_until", now.toISOString())
@@ -37,8 +38,13 @@ async function handle(req: Request) {
 
   // Mirror poll-clips: require sustained missing signals before rejecting,
   // so a transient blip at finalize time doesn't unfairly cost a clipper
-  // their earned payout.
-  const MISSING_THRESHOLD = 3;
+  // their earned payout — and never reject ghostwritten clips for it.
+  let ghostCampaigns: Set<string>;
+  try {
+    ghostCampaigns = await getGhostwritingCampaignIds(admin);
+  } catch (err) {
+    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+  }
 
   for (const clip of clips ?? []) {
     let impressions = clip.impressions;
@@ -48,7 +54,8 @@ async function handle(req: Request) {
       const lookup = await provider.getTweet(clip.tweet_id);
       if (lookup.deleted) {
         const nextMissing = missingCount + 1;
-        if (nextMissing >= MISSING_THRESHOLD) {
+        const ghostwritten = ghostCampaigns.has(clip.campaign_id);
+        if (shouldRejectMissingTweet({ ghostwritten, missingCount: nextMissing })) {
           await admin
             .from("clips")
             .update({
@@ -62,8 +69,9 @@ async function handle(req: Request) {
           rejected++;
           continue;
         }
-        // Not enough confirmations — finalize with last known impressions
-        // so the clipper still gets paid for confirmed views.
+        // Not enough confirmations (or a ghostwritten clip) — finalize with
+        // last known impressions so the clipper still gets paid for
+        // confirmed views.
         missingCount = nextMissing;
       } else if (lookup.impressionCount != null) {
         impressions = lookup.impressionCount;
