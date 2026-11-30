@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getXProvider } from "@/lib/x-provider";
 import { shouldPoll } from "@/lib/poll-cadence";
+import { getGhostwritingCampaignIds, shouldRejectMissingTweet } from "@/lib/ghostwriting";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -24,7 +25,7 @@ async function handle(req: Request) {
   const { data: clips, error } = await admin
     .from("clips")
     .select(
-      "id, tweet_id, submitted_at, last_polled_at, poll_count, x_author_id, missing_poll_count",
+      "id, campaign_id, tweet_id, submitted_at, last_polled_at, poll_count, x_author_id, missing_poll_count",
     )
     .eq("status", "tracking")
     .gt("tracking_until", new Date().toISOString())
@@ -39,13 +40,16 @@ async function handle(req: Request) {
   let rejected = 0;
   let suspected = 0;
 
-  // Number of consecutive "tweet missing" responses required before we
-  // reject a clip. The provider returns missing on real deletions but also
-  // on transient API blips (empty data on 200 OK, rate-limit edge cases,
-  // briefly-protected accounts). At hourly polling, 3 = ~3 hours of
-  // sustained missing — long enough to filter blips, short enough that
-  // genuine deletions still close out within the tracking window.
-  const MISSING_THRESHOLD = 3;
+  // Ghostwritten clips are never auto-rejected for a missing tweet (see
+  // lib/ghostwriting.ts); everything else needs MISSING_THRESHOLD
+  // consecutive misses before it's rejected as deleted.
+  let ghostCampaigns: Set<string>;
+  try {
+    ghostCampaigns = await getGhostwritingCampaignIds(admin);
+  } catch (err) {
+    // Fail closed: without this set we can't tell which clips are protected.
+    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+  }
 
   for (const clip of clips ?? []) {
     const due = shouldPoll({
@@ -63,7 +67,8 @@ async function handle(req: Request) {
 
       if (lookup.deleted) {
         const nextMissing = (clip.missing_poll_count ?? 0) + 1;
-        if (nextMissing >= MISSING_THRESHOLD) {
+        const ghostwritten = ghostCampaigns.has(clip.campaign_id);
+        if (shouldRejectMissingTweet({ ghostwritten, missingCount: nextMissing })) {
           await admin
             .from("clips")
             .update({
@@ -76,8 +81,9 @@ async function handle(req: Request) {
             .eq("id", clip.id);
           rejected++;
         } else {
-          // Keep tracking; this might be a transient API issue. The next
-          // successful poll will reset the counter.
+          // Keep tracking on the last known impressions; this might be a
+          // transient API issue (or a ghostwritten post, which we never
+          // reject). The next successful poll resets the counter.
           await admin
             .from("clips")
             .update({
